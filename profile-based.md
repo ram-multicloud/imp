@@ -1,25 +1,27 @@
-# Helm profile-based deployment (parent chart and subcharts)
+# Helm profiles with `--set` (parent chart and subcharts)
 
-Deploy one packaged chart (`.tgz`) and pick the sizing with a single flag:
+Ship only the `.tgz` and pick a profile with one flag:
 
 ```bash
-helm upgrade --install myapp mychart-0.1.0.tgz --set global.profile.name=small
+helm install myapp mychart-0.1.0.tgz --set global.profile.name=small
 ```
 
-> **Not yet tested:** these templates have not been rendered with Helm. Run the checks in step 7 before using them on a cluster.
+No script or extra files are needed. It works with the Helm CLI and Argo CD.
+
+> **Not yet tested** with Helm or Argo CD. Run the checks in step 6 first.
 
 ## How it works
 
 - All profiles live in the parent `values.yaml`, under `global`.
 - Helm passes `global` to every subchart.
-- A helper template merges the selected profile over each chart's own defaults.
+- A helper template merges the selected profile over each chart's defaults.
 
 ## 1. Layout
 
 ```
 mychart/
 ├── Chart.yaml
-├── values.yaml
+├── values.yaml              # parent defaults and all profiles
 ├── templates/
 │   ├── _helpers.tpl
 │   └── deployment.yaml
@@ -28,10 +30,7 @@ mychart/
     │   ├── Chart.yaml
     │   ├── values.yaml
     │   └── templates/deployment.yaml
-    └── worker/
-        ├── Chart.yaml
-        ├── values.yaml
-        └── templates/deployment.yaml
+    └── worker/              # same structure as api
 ```
 
 ## 2. Chart.yaml files
@@ -57,13 +56,12 @@ version: 0.1.0
 `mychart/values.yaml`:
 
 ```yaml
-# Parent defaults
 replicaCount: 1
 image: nginx:1.27
 
 global:
   profile:
-    name: small          # default profile
+    name: small              # default profile
   profiles:
     small:
       mychart:
@@ -85,9 +83,9 @@ global:
         replicaCount: 6
 ```
 
-Each key under a profile must match the chart name, or its alias if you set one.
+Each key under a profile must match the chart name, or its alias.
 
-`mychart/charts/api/values.yaml` and `mychart/charts/worker/values.yaml`:
+`values.yaml` in `api` and `worker`:
 
 ```yaml
 replicaCount: 1
@@ -97,7 +95,7 @@ resources: {}
 
 ## 4. Helper
 
-`mychart/templates/_helpers.tpl`. Subcharts can use it too, because template names are shared across the whole release.
+`mychart/templates/_helpers.tpl` (subcharts use it too):
 
 ```yaml
 {{- define "profile.values" -}}
@@ -113,7 +111,7 @@ resources: {}
 
 ## 5. Templates
 
-Use the same `deployment.yaml` in the parent and in both subcharts:
+Use this `templates/deployment.yaml` in the parent and in both subcharts:
 
 ```yaml
 {{- $v := include "profile.values" . | fromYaml }}
@@ -142,16 +140,12 @@ spec:
 
 Read values from `$v`, not `.Values`, or the profile is ignored.
 
-## 6. Package
+## 6. Package and check
 
 ```bash
 helm lint ./mychart
 helm package ./mychart      # creates mychart-0.1.0.tgz
-```
 
-## 7. Check before deploying
-
-```bash
 # Expect replicas 1, 1, 1
 helm template myapp mychart-0.1.0.tgz | grep -E 'name:|replicas:'
 
@@ -162,42 +156,71 @@ helm template myapp mychart-0.1.0.tgz --set global.profile.name=large | grep -E 
 helm template myapp mychart-0.1.0.tgz --set global.profile.name=huge
 ```
 
-## 8. Deploy
+## 7. Deploy with the Helm CLI
 
 ```bash
-helm upgrade --install myapp mychart-0.1.0.tgz \
-  --namespace myns --create-namespace \
-  --set global.profile.name=large
+helm install myapp mychart-0.1.0.tgz \
+  --set global.profile.name=large \
+  -n myns --create-namespace
 
-helm get values myapp -n myns      # shows the profile you passed
+helm upgrade myapp mychart-0.1.0.tgz \
+  --set global.profile.name=large -n myns
 ```
 
 Pass the profile on every upgrade, so the release does not change size by accident.
 
-## Add a profile or environment
+## 8. Deploy with Argo CD
 
-Add a block under `global.profiles` (for example `prod:`), then package again. To add it without repackaging, put it in a separate file:
-
-```yaml
-# prod.yaml
-global:
-  profile:
-    name: prod
-  profiles:
-    prod:
-      api:
-        replicaCount: 5
-```
+Push the chart to a registry that Argo CD has configured as a Helm repository (with `enableOCI: "true"`):
 
 ```bash
-helm upgrade --install myapp mychart-0.1.0.tgz -f prod.yaml
+helm push mychart-0.1.0.tgz oci://registry.example.com/charts
 ```
+
+`applicationset.yaml`:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: myapp
+  namespace: argocd
+spec:
+  goTemplate: true
+  generators:
+    - list:
+        elements:
+          - {env: dev, profile: small}
+          - {env: prod, profile: large}
+  template:
+    metadata:
+      name: 'myapp-{{.env}}'
+    spec:
+      project: default
+      source:
+        repoURL: registry.example.com/charts   # no oci:// prefix
+        chart: mychart
+        targetRevision: 0.1.0
+        helm:
+          releaseName: myapp
+          parameters:
+            - name: global.profile.name
+              value: '{{.profile}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'myapp-{{.env}}'
+      syncPolicy:
+        syncOptions:
+          - CreateNamespace=true
+```
+
+Manage each release with either the Helm CLI or Argo CD, not both.
 
 ## Limitations
 
 | Behaviour | What to do |
 |---|---|
-| The profile wins over `--set replicaCount=...` | Override the profile key: `--set global.profiles.large.api.replicaCount=8` |
-| `false` or `0` in a profile may not override a non-empty default | Keep the default empty, or set that value with `-f` on the normal key |
-| Third-party subcharts read `.Values`, so they ignore the profile | Override them with `-f`, under the subchart name |
+| The profile wins over `--set replicaCount=...` | Set the profile key: `--set global.profiles.large.api.replicaCount=8` |
+| `false` or `0` in a profile may not override a non-empty default | Keep that default empty |
+| Third-party subcharts read `.Values` and ignore the profile | Override them with `-f`, under the subchart name |
 | Subcharts depend on the parent's helper | Lint and deploy them through the parent |
